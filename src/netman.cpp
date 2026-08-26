@@ -496,8 +496,8 @@ namespace netman
         snapshot.active_interface_id = active_interface_id_;
         snapshot.route_generation = route_generation_;
         snapshot.queue_overflow_count = get_queue_overflow_count();
-        snapshot.interface_count = interface_count_;
-        snapshot.service_count = service_count_;
+        snapshot.interface_count = 0;
+        snapshot.service_count = 0;
 
         const int64_t now = now_us();
         for (size_t i = 0; i < k_max_interfaces; ++i) {
@@ -506,7 +506,7 @@ namespace netman
                 continue;
             }
 
-            interface_status_t &out = snapshot.interfaces[i];
+            interface_status_t &out = snapshot.interfaces[snapshot.interface_count++];
             out.id = static_cast<interface_id_t>(i);
             out.registered = true;
             out.admin_enabled = slot.admin_enabled;
@@ -534,7 +534,7 @@ namespace netman
                 continue;
             }
 
-            service_status_t &out = snapshot.services[i];
+            service_status_t &out = snapshot.services[snapshot.service_count++];
             out.service_id = slot.desc.service_id;
             out.domain_id = slot.desc.domain_id;
             out.registered = true;

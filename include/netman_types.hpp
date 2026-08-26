@@ -165,7 +165,8 @@ namespace netman
         int64_t last_path_success_us = 0;
     };
 
-    // Full manager snapshot returned by get_status().
+    // Full manager snapshot returned by get_status(). Registered entries are
+    // packed into [0, count); interface_status_t::id keeps the slot identity.
     struct status_snapshot_t {
         bool started = false;
         bool online = false;
