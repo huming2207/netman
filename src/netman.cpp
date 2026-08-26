@@ -109,13 +109,32 @@ namespace netman
         return required;
     }
 
-    bool net_manager::enqueue_event(const event_t &event, TickType_t wait_ticks)
+    bool net_manager::begin_submission()
+    {
+        __atomic_add_fetch(&submission_count_, 1U, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&accepting_events_, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+
+        __atomic_sub_fetch(&submission_count_, 1U, __ATOMIC_ACQ_REL);
+        return false;
+    }
+
+    void net_manager::end_submission()
+    {
+        __atomic_sub_fetch(&submission_count_, 1U, __ATOMIC_ACQ_REL);
+    }
+
+    bool net_manager::enqueue_event_unchecked(const event_t &event, TickType_t wait_ticks)
     {
         if (queue_ == nullptr) {
             return false;
         }
 
         if (xQueueSend(queue_, &event, wait_ticks) == pdTRUE) {
+            if (task_ != nullptr) {
+                xTaskNotify(task_, notify_queue, eSetBits);
+            }
             return true;
         }
 
@@ -128,9 +147,22 @@ namespace netman
             }
             resync_required_ = true;
             portEXIT_CRITICAL(&overflow_lock_);
+            if (task_ != nullptr) {
+                xTaskNotify(task_, notify_resync, eSetBits);
+            }
         }
 
         return false;
+    }
+
+    bool net_manager::enqueue_event(const event_t &event, TickType_t wait_ticks)
+    {
+        if (!begin_submission()) {
+            return false;
+        }
+        const bool queued = enqueue_event_unchecked(event, wait_ticks);
+        end_submission();
+        return queued;
     }
 
     bool net_manager::enqueue_interface_event(interface_id_t id, uint32_t generation, interface_event_t event, reason_t reason)
@@ -144,11 +176,24 @@ namespace netman
         return enqueue_event(e, 0);
     }
 
-    bool net_manager::enqueue_service_event(
-        uint8_t service_index, service_event_t event, domain_id_t domain_id, failure_class_t failure_class, reason_t reason, uint32_t route_generation
+    esp_err_t net_manager::enqueue_service_event(
+        service_id_t service_id, service_event_t event, domain_id_t domain_id, failure_class_t failure_class, reason_t reason,
+        uint32_t route_generation
     )
     {
-        (void)domain_id;
+        if (!begin_submission()) {
+            return ESP_ERR_INVALID_STATE;
+        }
+
+        const uint8_t service_index = find_service_index(service_id);
+        if (service_index == 0xff) {
+            end_submission();
+            return ESP_ERR_NOT_FOUND;
+        }
+        if (services_[service_index].desc.domain_id != domain_id) {
+            end_submission();
+            return ESP_ERR_INVALID_ARG;
+        }
 
         event_t e;
         e.source = event_source_t::service;
@@ -158,7 +203,9 @@ namespace netman
         e.failure_class = static_cast<uint8_t>(failure_class);
         e.route_generation = route_generation;
         e.value = 0;
-        return enqueue_event(e, 0);
+        const bool queued = enqueue_event_unchecked(e, 0);
+        end_submission();
+        return queued ? ESP_OK : ESP_ERR_NO_MEM;
     }
 
     void net_manager::publish_event(netman_event_type_t type, interface_id_t old_id, interface_id_t new_id, reason_t reason)
@@ -178,15 +225,16 @@ namespace netman
 
     void net_manager::set_default_netif_fallback()
     {
-        // Pick the best netif that is already up. Do not use the NULL
-        // override-clearing form here because this IDF version does not
-        // handle a NULL esp_netif handle in that path.
+        // This IDF version has no supported API for clearing a manual default
+        // override with NULL. Leave the previous override unchanged unless an
+        // eligible managed interface is available as a safe fallback.
         esp_netif_t *best = nullptr;
         int best_priority = INT_MIN;
+        const int64_t now = now_us();
 
         for (size_t i = 0; i < k_max_interfaces; ++i) {
             const interface_slot_t &slot = interfaces_[i];
-            if (!slot.registered || slot.desc.netif == nullptr || !esp_netif_is_netif_up(slot.desc.netif)) {
+            if (!is_eligible(slot, now) || slot.desc.netif == nullptr) {
                 continue;
             }
 
@@ -211,14 +259,12 @@ namespace netman
             return;
         }
 
-        interface_id_t old_id = active_interface_id_;
-        route_generation_++;
-        publish_event(netman_event_type_t::route_changing, old_id, target, reason);
+        const interface_id_t old_id = active_interface_id_;
 
         if (target != invalid_interface_id) {
             interface_slot_t &slot = interfaces_[target];
-            esp_err_t err = esp_netif_set_default_netif(slot.desc.netif);
-            if (err != ESP_OK) {
+            const esp_err_t err = esp_netif_set_default_netif(slot.desc.netif);
+            if (err != ESP_OK || esp_netif_get_default_netif() != slot.desc.netif) {
                 ESP_LOGE(k_tag, "failed to set default netif for %s: 0x%x", slot.desc.name, err);
                 return;
             }
@@ -227,6 +273,8 @@ namespace netman
             set_default_netif_fallback();
         }
 
+        route_generation_++;
+        publish_event(netman_event_type_t::route_changing, old_id, target, reason);
         active_interface_id_ = target;
         publish_event(netman_event_type_t::route_changed, old_id, target, reason);
         if (old_id == invalid_interface_id && target != invalid_interface_id) {
@@ -257,12 +305,15 @@ namespace netman
         }
 
         int64_t backoff_ms = CONFIG_NETMAN_RECOVER_BACKOFF_INITIAL_MS;
+        if (backoff_ms > CONFIG_NETMAN_RECOVER_BACKOFF_MAX_MS) {
+            backoff_ms = CONFIG_NETMAN_RECOVER_BACKOFF_MAX_MS;
+        }
         for (uint16_t i = 1; i < slot.failure_streak; ++i) {
-            backoff_ms *= CONFIG_NETMAN_RECOVER_BACKOFF_MULTIPLIER;
-            if (backoff_ms >= CONFIG_NETMAN_RECOVER_BACKOFF_MAX_MS) {
+            if (backoff_ms >= CONFIG_NETMAN_RECOVER_BACKOFF_MAX_MS / CONFIG_NETMAN_RECOVER_BACKOFF_MULTIPLIER) {
                 backoff_ms = CONFIG_NETMAN_RECOVER_BACKOFF_MAX_MS;
                 break;
             }
+            backoff_ms *= CONFIG_NETMAN_RECOVER_BACKOFF_MULTIPLIER;
         }
 
         slot.retry_at_us = now + (backoff_ms * k_us_per_ms);
@@ -289,11 +340,15 @@ namespace netman
         if (slot.ops.recover == nullptr) {
             return;
         }
+        if (slot.op_in_progress) {
+            return;
+        }
 
         slot.retry_at_us = 0;
         slot.generation++;
         slot.recover_count++;
         slot.op_in_progress = true;
+        slot.operation_deadline_us = now + (static_cast<int64_t>(CONFIG_NETMAN_RECOVER_OPERATION_TIMEOUT_MS) * k_us_per_ms);
         slot.last_reason = reason_t::recover_started;
         slot.last_change_us = now;
 
@@ -302,6 +357,7 @@ namespace netman
         if (err != ESP_OK) {
             ESP_LOGW(k_tag, "recover request failed immediately for interface %u: 0x%x", static_cast<unsigned>(id), err);
             slot.op_in_progress = false;
+            slot.operation_deadline_us = 0;
             slot.last_reason = reason_t::recover_failed;
             note_interface_failure(id);
         }
@@ -312,16 +368,39 @@ namespace netman
         const int64_t now = now_us();
         for (size_t i = 0; i < k_max_interfaces; ++i) {
             interface_slot_t &slot = interfaces_[i];
+            if (slot.registered && slot.op_in_progress && slot.operation_deadline_us != 0 && now >= slot.operation_deadline_us) {
+                slot.op_in_progress = false;
+                slot.operation_deadline_us = 0;
+                slot.last_reason = reason_t::recover_failed;
+                note_interface_failure(static_cast<interface_id_t>(i));
+            }
             if (slot.registered && slot.retry_at_us != 0 && now >= slot.retry_at_us) {
                 request_recover(static_cast<interface_id_t>(i));
             }
         }
     }
 
+    void net_manager::handle_resync()
+    {
+        if (!take_resync_required()) {
+            return;
+        }
+
+        for (size_t i = 0; i < k_max_interfaces; ++i) {
+            if (interfaces_[i].registered) {
+                update_slot_from_netif(interfaces_[i]);
+            }
+        }
+        handle_recovery_deadlines();
+        reconcile();
+        ESP_LOGW(k_tag, "queue overflow detected, resynced slot snapshots");
+    }
+
     void net_manager::schedule_deadline()
     {
         const int64_t now = now_us();
         int64_t deadline = INT64_MAX;
+        bool deadline_due = false;
 
         for (size_t i = 0; i < k_max_interfaces; ++i) {
             const interface_slot_t &slot = interfaces_[i];
@@ -329,11 +408,22 @@ namespace netman
                 continue;
             }
 
-            if (slot.retry_at_us > now && slot.retry_at_us < deadline) {
-                deadline = slot.retry_at_us;
+            if (slot.retry_at_us != 0) {
+                if (slot.retry_at_us <= now) {
+                    deadline_due = true;
+                } else if (slot.retry_at_us < deadline) {
+                    deadline = slot.retry_at_us;
+                }
             }
             if (slot.quarantine_until_us > now && slot.quarantine_until_us < deadline) {
                 deadline = slot.quarantine_until_us;
+            }
+            if (slot.op_in_progress && slot.operation_deadline_us != 0) {
+                if (slot.operation_deadline_us <= now) {
+                    deadline_due = true;
+                } else if (slot.operation_deadline_us < deadline) {
+                    deadline = slot.operation_deadline_us;
+                }
             }
         }
 
@@ -342,18 +432,29 @@ namespace netman
             if (is_eligible(active_slot, now)) {
                 const interface_id_t best = select_best_interface(interfaces_, k_max_interfaces, now);
                 if (best != invalid_interface_id && best != active_interface_id_ && slot_priority(interfaces_[best]) > slot_priority(active_slot)) {
-                    const int64_t hold_deadline =
-                        interfaces_[best].eligible_since_us + (static_cast<int64_t>(CONFIG_NETMAN_FAILBACK_HOLD_MS) * k_us_per_ms);
-                    if (hold_deadline > now && hold_deadline < deadline) {
-                        deadline = hold_deadline;
-                    }
-
+                    const int64_t hold_deadline = interfaces_[best].eligible_since_us +
+                                                  (static_cast<int64_t>(CONFIG_NETMAN_FAILBACK_HOLD_MS) * k_us_per_ms);
                     const int64_t dwell_deadline = active_slot.selected_since_us + (static_cast<int64_t>(CONFIG_NETMAN_MIN_DWELL_MS) * k_us_per_ms);
-                    if (dwell_deadline > now && dwell_deadline < deadline) {
-                        deadline = dwell_deadline;
+                    const int64_t failback_deadline = (hold_deadline > dwell_deadline) ? hold_deadline : dwell_deadline;
+                    if (failback_deadline <= now) {
+                        deadline_due = true;
+                    } else if (failback_deadline < deadline) {
+                        deadline = failback_deadline;
                     }
                 }
             }
+        }
+
+        if (deadline_due) {
+            if (timer_active_) {
+                esp_timer_stop(timer_);
+                timer_active_ = false;
+                timer_deadline_us_ = 0;
+            }
+            if (task_ != nullptr) {
+                xTaskNotify(task_, notify_timer_due, eSetBits);
+            }
+            return;
         }
 
         if (deadline == INT64_MAX) {
@@ -373,7 +474,8 @@ namespace netman
             esp_timer_stop(timer_);
         }
 
-        const esp_err_t err = esp_timer_start_once(timer_, deadline);
+        const uint64_t delay_us = static_cast<uint64_t>(deadline - now);
+        const esp_err_t err = esp_timer_start_once(timer_, delay_us);
         if (err != ESP_OK) {
             ESP_LOGW(k_tag, "failed to start deadline timer: 0x%x", err);
             timer_active_ = false;
@@ -418,8 +520,10 @@ namespace netman
             out.failure_streak = slot.failure_streak;
             out.recover_count = slot.recover_count;
             out.generation = slot.generation;
+            out.operation_in_progress = slot.op_in_progress;
             out.last_reason = slot.last_reason;
             out.last_change_us = slot.last_change_us;
+            out.operation_deadline_us = slot.operation_deadline_us;
             out.last_path_success_us = slot.last_path_success_us;
             std::snprintf(out.if_name, sizeof(out.if_name), "%s", slot.if_name);
         }
@@ -464,22 +568,26 @@ namespace netman
 
         const int64_t now = now_us();
         slot.last_change_us = now;
+        const reason_t reported_reason = static_cast<reason_t>(event.reason);
+        const auto reason_or = [reported_reason](reason_t fallback) {
+            return (reported_reason == reason_t::none) ? fallback : reported_reason;
+        };
 
         switch (static_cast<interface_event_t>(event.type)) {
         case interface_event_t::link_up:
             slot.link_up = true;
-            slot.last_reason = reason_t::link_up;
+            slot.last_reason = reason_or(reason_t::link_up);
             break;
         case interface_event_t::link_down:
             slot.link_up = false;
             slot.ipv4_ready = false;
             slot.ipv6_ready = false;
-            slot.last_reason = reason_t::link_down;
+            slot.last_reason = reason_or(reason_t::link_down);
             note_interface_failure(event.id);
             break;
         case interface_event_t::ipv4_ready:
             slot.ipv4_ready = true;
-            slot.last_reason = reason_t::ipv4_ready;
+            slot.last_reason = reason_or(reason_t::ipv4_ready);
             slot.failure_streak = 0;
             slot.health = 1;
             slot.retry_at_us = 0;
@@ -487,16 +595,16 @@ namespace netman
             break;
         case interface_event_t::ipv4_lost:
             slot.ipv4_ready = false;
-            slot.last_reason = reason_t::ipv4_lost;
+            slot.last_reason = reason_or(reason_t::ipv4_lost);
             note_interface_failure(event.id);
             break;
         case interface_event_t::ipv6_ready:
             slot.ipv6_ready = true;
-            slot.last_reason = reason_t::ipv6_ready;
+            slot.last_reason = reason_or(reason_t::ipv6_ready);
             break;
         case interface_event_t::ipv6_lost:
             slot.ipv6_ready = false;
-            slot.last_reason = reason_t::ipv6_lost;
+            slot.last_reason = reason_or(reason_t::ipv6_lost);
             if (!slot.ipv4_ready) {
                 note_interface_failure(event.id);
             }
@@ -504,7 +612,8 @@ namespace netman
         case interface_event_t::op_done:
             if (event.generation == slot.generation) {
                 slot.op_in_progress = false;
-                slot.last_reason = reason_t::recover_ok;
+                slot.operation_deadline_us = 0;
+                slot.last_reason = reason_or(reason_t::recover_ok);
                 slot.failure_streak = 0;
                 slot.health = 1;
                 slot.retry_at_us = 0;
@@ -514,28 +623,43 @@ namespace netman
         case interface_event_t::op_failed:
             if (event.generation == slot.generation) {
                 slot.op_in_progress = false;
-                slot.last_reason = reason_t::recover_failed;
+                slot.operation_deadline_us = 0;
+                slot.last_reason = reason_or(reason_t::recover_failed);
                 note_interface_failure(event.id);
             }
             break;
         case interface_event_t::health_ok:
             slot.health = 1;
             slot.failure_streak = 0;
-            slot.last_reason = reason_t::health_ok;
+            slot.last_reason = reason_or(reason_t::health_ok);
             slot.retry_at_us = 0;
             slot.quarantine_until_us = 0;
             break;
         case interface_event_t::health_failed:
             slot.health = 2;
-            slot.last_reason = reason_t::health_failed;
+            slot.last_reason = reason_or(reason_t::health_failed);
             break;
         case interface_event_t::admin_up:
+            if (slot.ops.admin_up != nullptr) {
+                const esp_err_t err = slot.ops.admin_up(slot.context);
+                if (err != ESP_OK) {
+                    ESP_LOGW(k_tag, "admin-up request failed for interface %u: 0x%x", static_cast<unsigned>(event.id), err);
+                    break;
+                }
+            }
             slot.admin_enabled = true;
-            slot.last_reason = reason_t::admin_up;
+            slot.last_reason = reason_or(reason_t::admin_up);
             break;
         case interface_event_t::admin_down:
+            if (slot.ops.admin_down != nullptr) {
+                const esp_err_t err = slot.ops.admin_down(slot.context);
+                if (err != ESP_OK) {
+                    ESP_LOGW(k_tag, "admin-down request failed for interface %u: 0x%x", static_cast<unsigned>(event.id), err);
+                    break;
+                }
+            }
             slot.admin_enabled = false;
-            slot.last_reason = reason_t::admin_down;
+            slot.last_reason = reason_or(reason_t::admin_down);
             break;
         case interface_event_t::none:
             break;
@@ -554,32 +678,49 @@ namespace netman
         }
 
         const int64_t now = now_us();
+        const bool current_route = (event.route_generation == route_generation_);
+        const reason_t reported_reason = static_cast<reason_t>(event.reason);
         switch (static_cast<service_event_t>(event.type)) {
         case service_event_t::connected:
-            slot.connected = true;
             slot.connect_count++;
+            if (!current_route) {
+                break;
+            }
+            slot.connected = true;
             slot.route_generation = event.route_generation;
-            slot.last_reason = reason_t::service_connected;
+            slot.last_reason = (reported_reason == reason_t::none) ? reason_t::service_connected : reported_reason;
             slot.last_path_success_us = now;
             if (active_interface_id_ != invalid_interface_id) {
                 interfaces_[active_interface_id_].last_path_success_us = now;
             }
             break;
         case service_event_t::disconnected:
-            slot.connected = false;
             slot.disconnect_count++;
+            if (!current_route) {
+                break;
+            }
+            slot.connected = false;
             slot.last_failure_class = static_cast<failure_class_t>(event.failure_class);
-            slot.last_reason = reason_t::service_disconnected;
+            slot.last_reason = (reported_reason == reason_t::none) ? reason_t::service_disconnected : reported_reason;
+            slot.route_generation = event.route_generation;
             break;
         case service_event_t::error:
-            slot.connected = false;
             slot.error_count++;
+            if (!current_route) {
+                break;
+            }
+            slot.connected = false;
             slot.last_failure_class = static_cast<failure_class_t>(event.failure_class);
-            slot.last_reason = reason_t::service_error;
+            slot.last_reason = (reported_reason == reason_t::none) ? reason_t::service_error : reported_reason;
+            slot.route_generation = event.route_generation;
             break;
         case service_event_t::path_success:
+            if (!current_route) {
+                break;
+            }
             slot.last_path_success_us = now;
-            slot.last_reason = reason_t::service_path_success;
+            slot.last_reason = (reported_reason == reason_t::none) ? reason_t::service_path_success : reported_reason;
+            slot.route_generation = event.route_generation;
             if (active_interface_id_ != invalid_interface_id) {
                 interfaces_[active_interface_id_].last_path_success_us = now;
             }
@@ -663,12 +804,7 @@ namespace netman
             handle_service_event(event);
             break;
         case event_source_t::core:
-            if (static_cast<core_event_t>(event.type) == core_event_t::timer_due) {
-                timer_active_ = false;
-                timer_deadline_us_ = 0;
-                handle_recovery_deadlines();
-                reconcile();
-            } else if (static_cast<core_event_t>(event.type) == core_event_t::recover_request) {
+            if (static_cast<core_event_t>(event.type) == core_event_t::recover_request) {
                 request_recover(event.id);
                 reconcile();
             } else if (static_cast<core_event_t>(event.type) == core_event_t::shutdown) {
@@ -682,45 +818,67 @@ namespace netman
 
     void net_manager::task_main()
     {
-        ESP_LOGI(k_tag, "manager task started");
-
-        reconcile();
-        schedule_deadline();
-        update_snapshot();
-
-        event_t event;
         while (true) {
-            if (xQueueReceive(queue_, &event, portMAX_DELAY) != pdTRUE) {
+            uint32_t notification = 0;
+            if (xTaskNotifyWait(0, UINT32_MAX, &notification, portMAX_DELAY) != pdTRUE ||
+                (notification & notify_start) == 0) {
                 continue;
             }
 
-            bool stop_requested = false;
-            process_event(event, stop_requested);
-            if (stop_requested) {
-                break;
-            }
-
-            if (take_resync_required()) {
-                for (size_t i = 0; i < k_max_interfaces; ++i) {
-                    if (interfaces_[i].registered) {
-                        update_slot_from_netif(interfaces_[i]);
-                    }
-                }
-                reconcile();
-                ESP_LOGW(k_tag, "queue overflow detected, resynced slot snapshots");
-            }
-
+            ESP_LOGI(k_tag, "manager task started");
+            reconcile();
             schedule_deadline();
             update_snapshot();
-        }
 
-        set_default_netif_fallback();
-        active_interface_id_ = invalid_interface_id;
-        started_ = false;
-        task_ = nullptr;
-        update_snapshot();
-        xSemaphoreGive(stopped_sem_);
-        vTaskDelete(nullptr);
+            bool stop_requested = false;
+            while (!stop_requested) {
+                if ((notification & notify_timer_due) != 0) {
+                    timer_active_ = false;
+                    timer_deadline_us_ = 0;
+                    handle_recovery_deadlines();
+                    reconcile();
+                }
+
+                event_t event;
+                while (!stop_requested && xQueueReceive(queue_, &event, 0) == pdTRUE) {
+                    process_event(event, stop_requested);
+                }
+
+                handle_resync();
+                if (stop_requested) {
+                    break;
+                }
+
+                schedule_deadline();
+                update_snapshot();
+
+                notification = 0;
+                if (xTaskNotifyWait(0, UINT32_MAX, &notification, portMAX_DELAY) != pdTRUE) {
+                    notification = 0;
+                }
+            }
+
+            __atomic_store_n(&accepting_events_, false, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&submission_count_, __ATOMIC_ACQUIRE) != 0) {
+                taskYIELD();
+            }
+            if (timer_active_) {
+                const esp_err_t err = esp_timer_stop(timer_);
+                if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+                    ESP_LOGW(k_tag, "failed to stop deadline timer: 0x%x", err);
+                }
+                timer_active_ = false;
+                timer_deadline_us_ = 0;
+            }
+
+            set_default_netif_fallback();
+            active_interface_id_ = invalid_interface_id;
+            started_ = false;
+            xQueueReset(queue_);
+            update_snapshot();
+            xSemaphoreGive(stopped_sem_);
+            ESP_LOGI(k_tag, "manager task stopped");
+        }
     }
 
     void net_manager::task_main_stub(void *arg) noexcept
@@ -734,14 +892,11 @@ namespace netman
     void net_manager::timer_callback_stub(void *arg) noexcept
     {
         net_manager *m = static_cast<net_manager *>(arg);
-        if (m == nullptr || m->queue_ == nullptr) {
+        if (m == nullptr || m->task_ == nullptr || !__atomic_load_n(&m->accepting_events_, __ATOMIC_ACQUIRE)) {
             return;
         }
 
-        event_t event;
-        event.source = event_source_t::core;
-        event.type = static_cast<uint8_t>(core_event_t::timer_due);
-        m->enqueue_event(event, 0);
+        xTaskNotify(m->task_, notify_timer_due, eSetBits);
     }
 
     uint8_t net_manager::find_service_index(service_id_t service_id) const
@@ -770,6 +925,8 @@ namespace netman
         active_interface_id_ = invalid_interface_id;
         route_generation_ = 0;
         started_ = false;
+        accepting_events_ = false;
+        submission_count_ = 0;
         resync_required_ = false;
         timer_active_ = false;
         timer_deadline_us_ = 0;
@@ -814,6 +971,22 @@ namespace netman
             return err;
         }
 
+        task_ = xTaskCreateStatic(
+            &net_manager::task_main_stub, "netman", CONFIG_NETMAN_TASK_STACK_SIZE, this, static_cast<UBaseType_t>(config_.task_priority), task_stack_,
+            &task_storage_
+        );
+        if (task_ == nullptr) {
+            esp_timer_delete(timer_);
+            timer_ = nullptr;
+            vSemaphoreDelete(stopped_sem_);
+            stopped_sem_ = nullptr;
+            vSemaphoreDelete(status_mutex_);
+            status_mutex_ = nullptr;
+            vQueueDelete(queue_);
+            queue_ = nullptr;
+            return ESP_ERR_NO_MEM;
+        }
+
         initialized_ = true;
         ESP_LOGI(k_tag, "initialized");
         return ESP_OK;
@@ -828,10 +1001,15 @@ namespace netman
             return ESP_ERR_INVALID_STATE;
         }
 
+        __atomic_store_n(&accepting_events_, false, __ATOMIC_RELEASE);
         if (timer_ != nullptr) {
             esp_timer_stop(timer_);
             esp_timer_delete(timer_);
             timer_ = nullptr;
+        }
+        if (task_ != nullptr) {
+            vTaskDelete(task_);
+            task_ = nullptr;
         }
         if (stopped_sem_ != nullptr) {
             vSemaphoreDelete(stopped_sem_);
@@ -854,6 +1032,7 @@ namespace netman
         active_interface_id_ = invalid_interface_id;
         route_generation_ = 0;
         queue_overflow_count_ = 0;
+        submission_count_ = 0;
         initialized_ = false;
         return ESP_OK;
     }
@@ -876,16 +1055,12 @@ namespace netman
             }
         }
 
+        xQueueReset(queue_);
         xSemaphoreTake(stopped_sem_, 0);
 
         started_ = true;
-        const BaseType_t ret = xTaskCreate(
-            &net_manager::task_main_stub, "netman", config_.task_stack_size, this, static_cast<UBaseType_t>(config_.task_priority), &task_
-        );
-        if (ret != pdPASS) {
-            started_ = false;
-            return ESP_ERR_NO_MEM;
-        }
+        __atomic_store_n(&accepting_events_, true, __ATOMIC_RELEASE);
+        xTaskNotify(task_, notify_start, eSetBits);
 
         return ESP_OK;
     }
@@ -894,6 +1069,9 @@ namespace netman
     {
         if (!started_) {
             return ESP_OK;
+        }
+        if (xTaskGetCurrentTaskHandle() == task_) {
+            return ESP_ERR_INVALID_STATE;
         }
 
         event_t event;
@@ -909,7 +1087,6 @@ namespace netman
             return ESP_ERR_TIMEOUT;
         }
 
-        task_ = nullptr;
         return ESP_OK;
     }
 
@@ -935,13 +1112,17 @@ namespace netman
                 continue;
             }
 
+            uint32_t generation = slot.generation + 1;
+            if (generation == 0) {
+                generation = 1;
+            }
             std::memset(&slot, 0, sizeof(slot));
             slot.desc = desc;
             slot.ops = ops;
             slot.context = context;
             slot.registered = true;
             slot.admin_enabled = desc.enabled;
-            slot.generation = 1;
+            slot.generation = generation;
 
             esp_netif_set_route_prio(desc.netif, desc.priority);
 
@@ -975,7 +1156,9 @@ namespace netman
             return ESP_ERR_INVALID_ARG;
         }
 
+        const uint32_t generation = interfaces_[id].generation;
         std::memset(&interfaces_[id], 0, sizeof(interfaces_[id]));
+        interfaces_[id].generation = generation;
         interface_count_--;
         return ESP_OK;
     }
@@ -987,6 +1170,15 @@ namespace netman
         }
 
         if (!started_) {
+            esp_err_t err = ESP_OK;
+            if (enabled && interfaces_[id].ops.admin_up != nullptr) {
+                err = interfaces_[id].ops.admin_up(interfaces_[id].context);
+            } else if (!enabled && interfaces_[id].ops.admin_down != nullptr) {
+                err = interfaces_[id].ops.admin_down(interfaces_[id].context);
+            }
+            if (err != ESP_OK) {
+                return err;
+            }
             interfaces_[id].admin_enabled = enabled;
             return ESP_OK;
         }
@@ -1061,64 +1253,45 @@ namespace netman
 
     esp_err_t net_manager::report_interface(interface_id_t id, uint32_t generation, interface_event_t event, reason_t reason) noexcept
     {
-        if (id >= k_max_interfaces || !interfaces_[id].registered) {
+        if (id >= k_max_interfaces) {
             return ESP_ERR_INVALID_ARG;
         }
 
-        return enqueue_interface_event(id, generation, event, reason) ? ESP_OK : ESP_ERR_NO_MEM;
+        if (!__atomic_load_n(&accepting_events_, __ATOMIC_ACQUIRE)) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (enqueue_interface_event(id, generation, event, reason)) {
+            return ESP_OK;
+        }
+        return __atomic_load_n(&accepting_events_, __ATOMIC_ACQUIRE) ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_STATE;
     }
 
     esp_err_t net_manager::handle_connect(service_id_t service_id, domain_id_t domain_id, uint32_t route_generation) noexcept
     {
-        const uint8_t index = find_service_index(service_id);
-        if (index == 0xff) {
-            return ESP_ERR_NOT_FOUND;
-        }
-
         return enqueue_service_event(
-                   index, service_event_t::connected, domain_id, failure_class_t::none, reason_t::service_connected, route_generation
-               )
-                   ? ESP_OK
-                   : ESP_ERR_NO_MEM;
+            service_id, service_event_t::connected, domain_id, failure_class_t::none, reason_t::service_connected, route_generation
+        );
     }
 
     esp_err_t net_manager::handle_path_success(service_id_t service_id, domain_id_t domain_id, uint32_t route_generation) noexcept
     {
-        const uint8_t index = find_service_index(service_id);
-        if (index == 0xff) {
-            return ESP_ERR_NOT_FOUND;
-        }
-
         return enqueue_service_event(
-                   index, service_event_t::path_success, domain_id, failure_class_t::none, reason_t::service_path_success, route_generation
-               )
-                   ? ESP_OK
-                   : ESP_ERR_NO_MEM;
+            service_id, service_event_t::path_success, domain_id, failure_class_t::none, reason_t::service_path_success, route_generation
+        );
     }
 
     esp_err_t net_manager::handle_disconnect(
         service_id_t service_id, domain_id_t domain_id, failure_class_t failure_class, reason_t reason, uint32_t route_generation
     ) noexcept
     {
-        const uint8_t index = find_service_index(service_id);
-        if (index == 0xff) {
-            return ESP_ERR_NOT_FOUND;
-        }
-
-        return enqueue_service_event(index, service_event_t::disconnected, domain_id, failure_class, reason, route_generation) ? ESP_OK
-                                                                                                                               : ESP_ERR_NO_MEM;
+        return enqueue_service_event(service_id, service_event_t::disconnected, domain_id, failure_class, reason, route_generation);
     }
 
     esp_err_t net_manager::handle_client_error(
         service_id_t service_id, domain_id_t domain_id, failure_class_t failure_class, reason_t reason, uint32_t route_generation
     ) noexcept
     {
-        const uint8_t index = find_service_index(service_id);
-        if (index == 0xff) {
-            return ESP_ERR_NOT_FOUND;
-        }
-
-        return enqueue_service_event(index, service_event_t::error, domain_id, failure_class, reason, route_generation) ? ESP_OK : ESP_ERR_NO_MEM;
+        return enqueue_service_event(service_id, service_event_t::error, domain_id, failure_class, reason, route_generation);
     }
 
     esp_err_t net_manager::get_status(status_snapshot_t &out) const noexcept
@@ -1165,15 +1338,21 @@ namespace netman
 
     esp_err_t net_manager::force_recover_interface(interface_id_t id) noexcept
     {
-        if (id >= k_max_interfaces || !interfaces_[id].registered) {
+        if (id >= k_max_interfaces) {
             return ESP_ERR_INVALID_ARG;
+        }
+        if (!__atomic_load_n(&accepting_events_, __ATOMIC_ACQUIRE)) {
+            return ESP_ERR_INVALID_STATE;
         }
 
         event_t event;
         event.source = event_source_t::core;
         event.type = static_cast<uint8_t>(core_event_t::recover_request);
         event.id = id;
-        return enqueue_event(event, 0) ? ESP_OK : ESP_ERR_NO_MEM;
+        if (enqueue_event(event, 0)) {
+            return ESP_OK;
+        }
+        return __atomic_load_n(&accepting_events_, __ATOMIC_ACQUIRE) ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_STATE;
     }
 
 } // namespace netman

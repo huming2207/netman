@@ -21,7 +21,7 @@ namespace netman
         net_manager(const net_manager &) = delete;
         net_manager &operator=(const net_manager &) = delete;
 
-        // Heap allocation happens only during init()/start()/deinit().
+        // Heap allocation happens only during init()/deinit().
         esp_err_t init(const netman_config_t &config) noexcept;
         esp_err_t deinit() noexcept;
         esp_err_t start() noexcept;
@@ -74,9 +74,15 @@ namespace netman
         };
 
         enum class core_event_t : uint8_t {
-            timer_due = 0,
-            shutdown,
+            shutdown = 0,
             recover_request,
+        };
+
+        enum notification_bits_t : uint32_t {
+            notify_start = 1U << 0,
+            notify_queue = 1U << 1,
+            notify_timer_due = 1U << 2,
+            notify_resync = 1U << 3,
         };
 
         struct event_t {
@@ -113,6 +119,7 @@ namespace netman
             int64_t selected_since_us = 0;
             int64_t quarantine_until_us = 0;
             int64_t retry_at_us = 0;
+            int64_t operation_deadline_us = 0;
             int64_t last_path_success_us = 0;
             char if_name[interface_name_max] = {0};
         };
@@ -143,10 +150,13 @@ namespace netman
         static bool has_global_ipv6(esp_netif_t *netif);
         static void update_slot_from_netif(interface_slot_t &slot);
 
+        bool begin_submission();
+        void end_submission();
+        bool enqueue_event_unchecked(const event_t &event, TickType_t wait_ticks);
         bool enqueue_event(const event_t &event, TickType_t wait_ticks);
         bool enqueue_interface_event(interface_id_t id, uint32_t generation, interface_event_t event, reason_t reason);
-        bool enqueue_service_event(
-            uint8_t service_index, service_event_t event, domain_id_t domain_id, failure_class_t failure_class, reason_t reason,
+        esp_err_t enqueue_service_event(
+            service_id_t service_id, service_event_t event, domain_id_t domain_id, failure_class_t failure_class, reason_t reason,
             uint32_t route_generation
         );
         void publish_event(netman_event_type_t type, interface_id_t old_id, interface_id_t new_id, reason_t reason);
@@ -155,6 +165,7 @@ namespace netman
         void note_interface_failure(interface_id_t id);
         void request_recover(interface_id_t id);
         void handle_recovery_deadlines();
+        void handle_resync();
         void schedule_deadline();
         void update_snapshot();
         void handle_interface_event(const event_t &event);
@@ -170,6 +181,7 @@ namespace netman
         bool initialized_ = false;
         bool started_ = false;
         bool timer_active_ = false;
+        bool accepting_events_ = false;
         bool resync_required_ = false;
         int64_t timer_deadline_us_ = 0;
         uint32_t route_generation_ = 0;
@@ -177,9 +189,12 @@ namespace netman
         uint16_t queue_overflow_count_ = 0;
         uint8_t interface_count_ = 0;
         uint8_t service_count_ = 0;
+        uint32_t submission_count_ = 0;
 
         QueueHandle_t queue_ = nullptr;
         TaskHandle_t task_ = nullptr;
+        StaticTask_t task_storage_;
+        alignas(16) StackType_t task_stack_[CONFIG_NETMAN_TASK_STACK_SIZE];
         esp_timer_handle_t timer_ = nullptr;
         SemaphoreHandle_t status_mutex_ = nullptr;
         SemaphoreHandle_t stopped_sem_ = nullptr;

@@ -24,6 +24,7 @@ menu "Netman"
 
     config NETMAN_TASK_STACK_SIZE
         int "Manager task stack size (bytes)"
+        range 3072 8192
         default 4096
         help
             Stack size for the manager task. Start with 4096 bytes and tune
@@ -45,6 +46,7 @@ menu "Netman"
 
     config NETMAN_FAILBACK_HOLD_MS
         int "Failback hold time (ms)"
+        range 0 300000
         default 15000
         help
             A higher-priority interface must stay eligible for this long
@@ -52,6 +54,7 @@ menu "Netman"
 
     config NETMAN_MIN_DWELL_MS
         int "Minimum active dwell time (ms)"
+        range 0 300000
         default 10000
         help
             Minimum time an active interface stays selected before a
@@ -59,20 +62,31 @@ menu "Netman"
 
     config NETMAN_RECOVER_BACKOFF_INITIAL_MS
         int "Initial recovery backoff (ms)"
+        range 1 300000
         default 1000
         help
             First retry delay for a failed interface.
 
     config NETMAN_RECOVER_BACKOFF_MAX_MS
         int "Maximum recovery backoff (ms)"
+        range 1 1800000
         default 60000
         help
             Upper bound for recovery retry delay.
 
     config NETMAN_RECOVER_BACKOFF_MULTIPLIER
         int "Recovery backoff multiplier"
+        range 1 16
         default 2
         help
             Exponential backoff multiplier for consecutive recoveries.
+
+    config NETMAN_RECOVER_OPERATION_TIMEOUT_MS
+        int "Recovery operation timeout (ms)"
+        range 100 600000
+        default 120000
+        help
+            Maximum time an accepted asynchronous recovery request may remain
+            incomplete before it is treated as failed.
 
 endmenu

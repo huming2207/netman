@@ -91,9 +91,9 @@ namespace netman
 
     using netman_event_callback_t = void (*)(void *context, const netman_event_t &event);
 
-    // Static manager configuration. All values must outlive the manager.
+    // Static manager configuration. Callback context must outlive the manager.
+    // The task stack is fixed by CONFIG_NETMAN_TASK_STACK_SIZE.
     struct netman_config_t {
-        uint32_t task_stack_size = CONFIG_NETMAN_TASK_STACK_SIZE;
         int task_priority = CONFIG_NETMAN_TASK_PRIORITY;
         netman_event_callback_t on_event = nullptr;
         void *on_event_context = nullptr;
@@ -141,8 +141,10 @@ namespace netman
         uint16_t failure_streak = 0;
         uint16_t recover_count = 0;
         uint32_t generation = 0;
+        bool operation_in_progress = false;
         reason_t last_reason = reason_t::none;
         int64_t last_change_us = 0;
+        int64_t operation_deadline_us = 0;
         int64_t last_path_success_us = 0;
         char if_name[interface_name_max] = {0};
     };
