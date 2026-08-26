@@ -1008,6 +1008,7 @@ namespace netman
             timer_ = nullptr;
         }
         if (task_ != nullptr) {
+            vTaskSuspend(task_);
             vTaskDelete(task_);
             task_ = nullptr;
         }
