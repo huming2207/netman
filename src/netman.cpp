@@ -1079,11 +1079,14 @@ namespace netman
         event.type = static_cast<uint8_t>(core_event_t::shutdown);
 
         const TickType_t wait_ticks = pdMS_TO_TICKS(timeout_ms);
+        const TickType_t started_at = xTaskGetTickCount();
         if (!enqueue_event(event, wait_ticks)) {
             return ESP_ERR_TIMEOUT;
         }
 
-        if (xSemaphoreTake(stopped_sem_, wait_ticks) != pdTRUE) {
+        const TickType_t elapsed = xTaskGetTickCount() - started_at;
+        const TickType_t remaining = (elapsed < wait_ticks) ? (wait_ticks - elapsed) : 0;
+        if (xSemaphoreTake(stopped_sem_, remaining) != pdTRUE) {
             return ESP_ERR_TIMEOUT;
         }
 
